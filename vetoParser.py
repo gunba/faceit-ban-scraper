@@ -1,83 +1,129 @@
+"""Compute per-map ban/pick preferences for a team from scraped veto CSV.
+
+Input CSV is the output of scrape_vetoes.py (DictReader; expects a `veto_data`
+column holding a Python-list-literal of strings like `"3. de_mirage picked by
+TeamName"`). Each match's contribution is weighted by recency
+(weight = decay ** index_from_most_recent).
+"""
+
+import argparse
+import ast
 import csv
-import os
+import sys
+from collections import defaultdict
 
-# AI generated slop
-def process_veto_data(csv_file, team_name):
-    veto_data = []
-    with open(csv_file, 'r') as file:
-        reader = csv.reader(file)
-        for row in reader:
-            veto_data.append(eval(row[1]))
+GAMES = {
+    "cs2": {
+        "groups": None,
+        "pretty": lambda m: m.removeprefix("de_").replace("_", " ").title(),
+    },
+    "ow2": {
+        "groups": {
+            "Control": ["Lijiang Tower", "Nepal", "Samoa", "Ilios"],
+            "Hybrid": ["King's Row", "Blizzard World", "Midtown", "Hollywood"],
+            "Push": ["Colosseo", "New Queen Street", "Esperança"],
+            "Flashpoint": ["Suravasa", "New Junk City"],
+            "Escort": ["Dorado", "Circuit Royal", "Shambali Monastery", "Rialto"],
+        },
+        "pretty": lambda m: m,
+    },
+}
 
-    map_types = {
-        'Control': ['Lijiang Tower', 'Nepal', 'Samoa', 'Ilios'],
-        'Hybrid': ['King\'s Row', 'Blizzard World', 'Midtown', 'Hollywood'],
-        'Push': ['Colosseo', 'New Queen Street', 'Esperança'],
-        'Flashpoint': ['Suravasa', 'New Junk City'],
-        'Escort': ['Dorado', 'Circuit Royal', 'Shambali Monastery', 'Rialto']
-    }
 
-    team_preferences = {map_type: {map_name: 0 for map_name in maps} for map_type, maps in map_types.items()}
-    map_type_decisions = {map_type: 0 for map_type in map_types}
+def parse_line(line: str) -> tuple[str, str, str] | None:
+    """Return (team, action, map_name) or None if unparseable.
 
-    weight = -0.1
-    for match_data in veto_data:
-        current_map_type = None
-        map_type_bans = 0
-        weight = min(1, weight+0.1)
-        for ban_or_pick in match_data:
-            if 'banned' in ban_or_pick:
-                team, map_name = ban_or_pick.split(' banned ')
-                team = team.split('. ')[1]
-                if team == team_name:
-                    for map_type, maps in map_types.items():
-                        if map_name in maps:
-                            current_map_type = map_type
-                            map_type_bans += 1
-                            if map_type_bans < 2:
-                                team_preferences[map_type][map_name] -= (1 - weight)
-                                print(map_name)
-                                map_type_decisions[map_type] += 1
-                            break
-                else:
-                    if current_map_type:
-                        map_type_bans += 1
-                        if map_type_bans == len(map_types[current_map_type]):
-                            current_map_type = None
-                            map_type_bans = 0
-            elif 'picked by' in ban_or_pick:
-                map_name, team = ban_or_pick.split(' picked by ')
-                map_name = map_name.split('. ')[1]
-                if team == team_name:
-                    for map_type, maps in map_types.items():
-                        if map_name in maps:
-                            team_preferences[map_type][map_name] += (1 - weight)
-                            map_type_decisions[map_type] += 1
-                            break
+    action is "ban" or "pick".
+    """
+    _, _, rest = line.partition(". ")
+    if not rest:
+        return None
+    if " banned " in rest:
+        team, _, map_name = rest.partition(" banned ")
+        return team, "ban", map_name
+    if " picked by " in rest:
+        map_name, _, team = rest.partition(" picked by ")
+        return team, "pick", map_name
+    return None
 
-    # Normalize the scores based on the total number of decisions for each map type
-    for map_type, preferences in team_preferences.items():
-        total_decisions = map_type_decisions[map_type]
-        if total_decisions > 0:
-            for map_name in preferences:
-                team_preferences[map_type][map_name] /= total_decisions
 
-    return team_preferences
+def score_team(rows: list[dict], team: str, decay: float) -> dict[str, float]:
+    score: dict[str, float] = defaultdict(float)
+    for i, row in enumerate(rows):
+        weight = decay ** i
+        for line in ast.literal_eval(row["veto_data"]):
+            parsed = parse_line(line)
+            if not parsed:
+                continue
+            actor, action, map_name = parsed
+            if actor != team:
+                continue
+            if action == "pick":
+                score[map_name] += weight
+            else:
+                score[map_name] -= weight
+    return dict(score)
 
-# Get the script directory
-script_directory = os.path.dirname(os.path.abspath(__file__))
 
-# Specify the relative path to the CSV file from the script directory
-csv_directory = 'output'
-csv_file = 'processed_rows.csv'
-file_path = os.path.join(script_directory, csv_directory, csv_file)
+def print_flat(score: dict[str, float], pretty) -> None:
+    if not score:
+        print("(no matches for this team in the dataset)")
+        return
+    rows = sorted(score.items(), key=lambda kv: kv[1], reverse=True)
+    width = max(len(pretty(m)) for m, _ in rows)
+    for m, s in rows:
+        print(f"  {pretty(m).ljust(width)}  {s:+.3f}")
 
-# Example usage
-team_name = 'Ex Oblivione'
-team_preferences = process_veto_data(file_path, team_name)
 
-for map_type, preferences in team_preferences.items():
-    sorted_preferences = sorted(preferences.items(), key=lambda x: x[1], reverse=True)
-    preference_string = f"{map_type}: " + " > ".join([f"{map_name} ({round(score * 5, 3)})" for map_name, score in sorted_preferences])
-    print(preference_string)
+def print_grouped(
+    score: dict[str, float], groups: dict[str, list[str]], pretty
+) -> None:
+    for group, maps in groups.items():
+        sub = {m: score.get(m, 0.0) for m in maps}
+        ranked = sorted(sub.items(), key=lambda kv: kv[1], reverse=True)
+        line = " > ".join(f"{pretty(m)} ({s:+.3f})" for m, s in ranked)
+        print(f"{group}: {line}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--csv", required=True, help="Path to scraped veto CSV")
+    parser.add_argument("--team", required=True, help="Team name to analyze")
+    parser.add_argument(
+        "--game",
+        default="cs2",
+        choices=sorted(GAMES.keys()),
+        help="Game id (default: cs2)",
+    )
+    parser.add_argument(
+        "--decay",
+        type=float,
+        default=0.95,
+        help="Per-match recency weight (newer matches first; default 0.95)",
+    )
+    args = parser.parse_args()
+
+    cfg = GAMES[args.game]
+    with open(args.csv, newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    if not rows:
+        print("CSV has no rows", file=sys.stderr)
+        return 1
+    if "veto_data" not in (rows[0] if rows else {}):
+        print("CSV missing 'veto_data' column", file=sys.stderr)
+        return 1
+
+    score = score_team(rows, args.team, args.decay)
+    print(
+        f"team={args.team}  game={args.game}  matches={len(rows)}  decay={args.decay}"
+    )
     print()
+    if cfg["groups"]:
+        print_grouped(score, cfg["groups"], cfg["pretty"])
+    else:
+        print_flat(score, cfg["pretty"])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
